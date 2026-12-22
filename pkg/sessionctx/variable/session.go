@@ -1107,6 +1107,8 @@ type SessionVars struct {
 
 	// RiskRangeSkewRatio is used to control the ratio of skew that is applied to range predicates that fall within a single bucket or outside the histogram bucket range.
 	RiskRangeSkewRatio float64
+	// RiskEngineBias is tidb_opt_risk_engine_bias, see vardef.TiDBOptRiskEngineBias.
+	RiskEngineBias float64
 
 	// RiskScaleNDVSkewRatio controls the NDV estimation risk strategy for scaling NDV estimation.
 	RiskScaleNDVSkewRatio float64
@@ -2450,6 +2452,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		CorrelationExpFactor:             vardef.DefOptCorrelationExpFactor,
 		RiskEqSkewRatio:                  vardef.DefOptRiskEqSkewRatio,
 		RiskRangeSkewRatio:               vardef.DefOptRiskRangeSkewRatio,
+		RiskEngineBias:                   vardef.DefOptRiskEngineBias,
 		cpuFactor:                        vardef.DefOptCPUFactor,
 		copCPUFactor:                     vardef.DefOptCopCPUFactor,
 		CopTiFlashConcurrencyFactor:      vardef.DefOptTiFlashConcurrencyFactor,

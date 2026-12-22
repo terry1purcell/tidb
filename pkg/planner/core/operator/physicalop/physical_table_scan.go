@@ -125,6 +125,10 @@ func (p *PhysicalTableScan) HasFullTextIndexPushDown() bool {
 type PhysicalTableScan struct {
 	PhysicalSchemaProducer
 
+	// EngineRiskPenalty multiplies the cost of a TiFlash scan when tidb_opt_risk_engine_bias keeps
+	// table accesses with an uncertain row count estimate on TiKV. 0 and 1 mean no penalty.
+	EngineRiskPenalty float64
+
 	// AccessCondition is used to calculate range.
 	AccessCondition []expression.Expression
 	FilterCondition []expression.Expression // TODO(hawkingrei): make it private

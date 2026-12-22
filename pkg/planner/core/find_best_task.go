@@ -2725,6 +2725,15 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		}
 	}()
 
+	// engineBest keeps the cheapest task of each storage engine, for the risk-gated engine choice
+	// made after the loop.
+	engineBest := newRiskEngineChoice(ds)
+	defer func() {
+		if err == nil && t != nil {
+			t = engineBest.choose(t)
+		}
+	}()
+
 	for _, candidate := range candidates {
 		path := candidate.path
 		if path.PartialIndexPaths != nil {
@@ -2746,6 +2755,9 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			}
 			if curIsBetter {
 				t = idxMergeTask
+			}
+			if err := engineBest.offer(idxMergeTask, path); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -2845,6 +2857,9 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 				}
 				if curIsBetter {
 					t = pointGetTask
+					if err := engineBest.offer(pointGetTask, path); err != nil {
+						return nil, err
+					}
 					continue
 				}
 			}
@@ -2877,6 +2892,9 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			if curIsBetter {
 				t = tblTask
 			}
+			if err := engineBest.offer(tblTask, path); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		// TiFlash storage do not support index scan.
@@ -2898,9 +2916,116 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		if curIsBetter {
 			t = idxTask
 		}
+		if err := engineBest.offer(idxTask, path); err != nil {
+			return nil, err
+		}
 	}
 
 	return
+}
+
+// tidb_opt_risk_engine_bias: which storage engine takes a table access with an uncertain row
+// count estimate.
+//
+// TiKV and TiFlash fail differently when an estimate is too low. A TiKV range scan or index
+// lookup reads as many rows as there really are, so its cost has no bound. A TiFlash scan costs
+// about the same whatever the estimate was, but each one takes a large share of an engine that
+// the whole workload shares. Which of the two should take the uncertain accesses therefore
+// depends on how the engines are provisioned, which the optimizer cannot know and the variable
+// tells it.
+//
+// The uncertainty of a TiKV access path is the ratio between its worst-case and its estimated
+// row count (AccessPath.MaxCountAfterAccess / CountAfterAccess), 1 if no risk was identified.
+// The cost of the engine that the bias points away from is multiplied by ratio^|bias|, so a path
+// with no identified risk is never affected:
+//
+//   - bias > 0 (toward TiFlash): the cheapest TiKV task is compared with the cheapest TiFlash
+//     task at ratio^bias times its cost, see riskEngineChoice. With a bias of 1 that is roughly
+//     its cost in the worst case.
+//   - bias < 0 (toward TiKV): the TiFlash scan costs ratio^|bias| times more, see
+//     tiflashRiskPenalty. The penalty is part of the scan cost because operators above the
+//     table also ask for TiFlash plans directly, where no TiKV task is at hand to compare with.
+
+// pathRiskRatio returns worst-case / estimated row count of an access path, at least 1.
+func pathRiskRatio(path *util.AccessPath) float64 {
+	if path.CountAfterAccess > 0 && path.MaxCountAfterAccess > path.CountAfterAccess {
+		return path.MaxCountAfterAccess / path.CountAfterAccess
+	}
+	return 1
+}
+
+// tiflashRiskPenalty returns the factor to multiply the cost of a TiFlash scan of ds by.
+// The risk is taken from the TiKV path that reads the fewest rows, which is the path TiFlash
+// competes with.
+func tiflashRiskPenalty(ds *logicalop.DataSource) float64 {
+	vars := ds.SCtx().GetSessionVars()
+	if _, ok := vars.GetIsolationReadEngines()[kv.TiKV]; !ok || ds.PreferStoreType&h.PreferTiFlash != 0 {
+		return 1 // TiKV cannot take this access
+	}
+	var best *util.AccessPath
+	for _, path := range ds.PossibleAccessPaths {
+		if path.StoreType == kv.TiFlash || path.PartialIndexPaths != nil {
+			continue
+		}
+		if best == nil || path.CountAfterAccess < best.CountAfterAccess {
+			best = path
+		}
+	}
+	if best == nil {
+		return 1
+	}
+	vars.RecordRelevantOptVar(vardef.TiDBOptRiskEngineBias)
+	if vars.RiskEngineBias >= 0 {
+		return 1
+	}
+	return math.Pow(pathRiskRatio(best), -vars.RiskEngineBias)
+}
+
+// riskEngineChoice keeps the cheapest task of each storage engine for one table access, and
+// applies a bias toward TiFlash when the two are compared.
+type riskEngineChoice struct {
+	bias float64
+
+	kv, flash         base.Task
+	kvCost, flashCost float64
+	// kvRisk is the risk ratio of the access path of the cheapest TiKV task.
+	kvRisk float64
+}
+
+func newRiskEngineChoice(ds *logicalop.DataSource) *riskEngineChoice {
+	return &riskEngineChoice{bias: ds.SCtx().GetSessionVars().RiskEngineBias}
+}
+
+// offer records a candidate task and the access path it was built from.
+func (c *riskEngineChoice) offer(task base.Task, path *util.AccessPath) error {
+	if c.bias <= 0 || task == nil || task.Invalid() {
+		return nil
+	}
+	cost, invalid, err := getTaskPlanCost(task)
+	if err != nil || invalid {
+		return err
+	}
+	if path.StoreType == kv.TiFlash {
+		if c.flash == nil || cost < c.flashCost {
+			c.flash, c.flashCost = task, cost
+		}
+		return nil
+	}
+	if c.kv == nil || cost < c.kvCost {
+		c.kv, c.kvCost, c.kvRisk = task, cost, pathRiskRatio(path)
+	}
+	return nil
+}
+
+// choose returns the task to use, given the task that plain cost comparison picked.
+func (c *riskEngineChoice) choose(best base.Task) base.Task {
+	if c.kv == nil || c.flash == nil || c.kvRisk <= 1 {
+		return best
+	}
+	if c.flashCost < c.kvCost*math.Pow(c.kvRisk, c.bias) {
+		return c.flash
+	}
+	return c.kv
 }
 
 // skipScanSkylineChecking reports whether the DataSource and required property
@@ -3683,6 +3808,9 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	ts, _, err := physicalop.GetOriginalPhysicalTableScan(ds, prop, candidate.path, candidate.matchPropResult.Matched())
 	if err != nil {
 		return base.InvalidTask, err
+	}
+	if ts.StoreType == kv.TiFlash {
+		ts.EngineRiskPenalty = tiflashRiskPenalty(ds)
 	}
 	// In disaggregated tiflash mode, only MPP is allowed, cop and batchCop is deprecated.
 	// So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.

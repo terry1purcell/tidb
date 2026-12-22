@@ -415,9 +415,11 @@ const (
 	// TiDBOptRiskRangeSkewRatio controls the amount of skew that is applied to range predicate estimation when a range falls within a bucket or outside the histogram bucket range.
 	TiDBOptRiskRangeSkewRatio = "tidb_opt_risk_range_skew_ratio"
 	// TiDBOptRiskEngineBias says which storage engine should take a table access whose row count
-	// estimate is uncertain, and how strongly. A positive value moves such accesses to TiFlash,
-	// whose scan cost does not depend on the estimate; a negative value keeps them on TiKV, for
-	// deployments where TiFlash has no capacity to spare. 0 compares the engines by cost alone.
+	// estimate is high-risk, and how much extra cost that is worth. A value above 1 moves such
+	// accesses to TiFlash when the TiFlash plan costs up to that many times the TiKV plan; a value
+	// below -1 keeps them on TiKV when the TiKV plan costs up to that many times the TiFlash plan,
+	// for deployments where TiFlash has no capacity to spare. Values from -1 to 1, including the
+	// default 0, compare the engines by cost alone.
 	TiDBOptRiskEngineBias = "tidb_opt_risk_engine_bias"
 
 	// TiDBOptRiskScaleNDVSkewRatio controls the NDV estimation risk strategy for scaling NDV estimation.

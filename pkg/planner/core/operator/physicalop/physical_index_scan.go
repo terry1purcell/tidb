@@ -52,6 +52,9 @@ import (
 
 // PhysicalIndexScan represents an index scan plan.
 type PhysicalIndexScan struct {
+	// EngineRisk: see PhysicalTableScan.EngineRisk.
+	EngineRisk bool
+
 	PhysicalSchemaProducer
 
 	// AccessCondition is used to calculate range.

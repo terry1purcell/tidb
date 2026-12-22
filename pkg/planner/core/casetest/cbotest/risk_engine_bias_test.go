@@ -28,7 +28,7 @@ func TestRiskEngineBias(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int, b int, c int, d varchar(100), key a(a))")
+	tk.MustExec("create table t (a int, b int, c int, d varchar(100), key a(a), key bac(b, a, c))")
 	insert := func(from, to int) {
 		for start := from; start < to; start += 2000 {
 			values := make([]string, 0, 2000)
@@ -58,29 +58,32 @@ func TestRiskEngineBias(t *testing.T) {
 		return "tikv"
 	}
 
-	// An index lookup of about 14 rows is 4 times cheaper than the TiFlash scan. The range lies
-	// inside one histogram bucket, so its worst case is 7 times the estimate.
-	inBucket := "select c, d from t where a between 100 and 110"
-	require.Equal(t, "tikv", engine("0", inBucket))
-	require.Equal(t, "tiflash", engine("1", inBucket)) // compared at the worst case, TiKV loses
-	require.Equal(t, "tikv", engine("0.5", inBucket))  // a weaker bias is not enough
-	require.Equal(t, "tikv", engine("-1", inBucket))   // already on TiKV
+	check := func(sql string, cases ...[2]string) {
+		for _, c := range cases {
+			require.Equal(t, c[1], engine(c[0], sql), "bias %s: %s", c[0], sql)
+		}
+	}
 
-	// The rows above 20000 were inserted after ANALYZE, so ranges there are estimated from the
-	// modify count, with a worst case 4 times the estimate.
-	// One row is estimated: TiKV is 40 times cheaper, and no bias moves it.
-	tiny := "select c, d from t where a between 21000 and 21010"
-	require.Equal(t, "tikv", engine("0", tiny))
-	require.Equal(t, "tikv", engine("1", tiny))
-	// TiFlash is cheaper by less than the risk ratio: a bias toward TiKV keeps the access there.
-	wide := "select c, d from t where a between 21000 and 22000"
-	require.Equal(t, "tiflash", engine("0", wide))
-	require.Equal(t, "tiflash", engine("1", wide))
-	require.Equal(t, "tikv", engine("-1", wide))
-	// TiFlash is cheaper by more than the risk ratio: it stays on TiFlash.
-	wider := "select c, d from t where a between 21000 and 23000"
-	require.Equal(t, "tiflash", engine("0", wider))
-	require.Equal(t, "tiflash", engine("-1", wider))
+	// The index bac serves b = 3 in the order of a, so the LIMIT stops the scan early. c < 20 is a
+	// filter on the index, estimated to leave about 76 of the 1300 rows; if it removed nothing all
+	// 1300 would be looked up, so the access is high-risk. The TiFlash plan costs about 17 times
+	// more: a tolerance of 30 moves the query there, 10 does not.
+	check("select a, d from t where b = 3 and c < 20 order by a limit 5",
+		[2]string{"0", "tikv"}, [2]string{"10", "tikv"}, [2]string{"30", "tiflash"}, [2]string{"-30", "tikv"})
+
+	// The range lies inside one histogram bucket: the worst case is 7 times the estimate but only
+	// about 100 rows, so the access is not high-risk and no tolerance moves it.
+	inBucket := "select c, d from t where a between 100 and 110"
+	check(inBucket, [2]string{"0", "tikv"}, [2]string{"100", "tikv"})
+
+	// The rows above 20000 were inserted after ANALYZE: the worst case is 4 times the estimate
+	// and above 1000 rows. The TiKV plan costs about 4.6 times more than the TiFlash plan, so a
+	// tolerance of 5 keeps the access on TiKV and 3 does not.
+	check("select c, d from t where a between 21000 and 23000",
+		[2]string{"0", "tiflash"}, [2]string{"-3", "tiflash"}, [2]string{"-5", "tikv"}, [2]string{"5", "tiflash"})
+
+	// A range across many buckets inside the analyzed data has no identified risk.
+	check("select c, d from t where a between 1000 and 3000", [2]string{"0", "tiflash"}, [2]string{"-100", "tiflash"})
 
 	// The variable is reported as relevant when both engines can serve the access.
 	tk.MustExec("set tidb_opt_risk_engine_bias = 0")

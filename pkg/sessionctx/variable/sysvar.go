@@ -2463,7 +2463,7 @@ var defaultSysVars = []*SysVar{
 		s.RiskRangeSkewRatio = tidbOptFloat64(val, vardef.DefOptRiskRangeSkewRatio)
 		return nil
 	}},
-	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptRiskEngineBias, Value: strconv.FormatFloat(vardef.DefOptRiskEngineBias, 'f', -1, 64), Type: vardef.TypeFloat, MinValue: -1, MaxValue: 1, IsHintUpdatableVerified: true, SetSession: func(s *SessionVars, val string) error {
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptRiskEngineBias, Value: strconv.FormatFloat(vardef.DefOptRiskEngineBias, 'f', -1, 64), Type: vardef.TypeFloat, MinValue: -1000, MaxValue: 1000, IsHintUpdatableVerified: true, SetSession: func(s *SessionVars, val string) error {
 		s.RiskEngineBias = tidbOptFloat64(val, vardef.DefOptRiskEngineBias)
 		return nil
 	}},

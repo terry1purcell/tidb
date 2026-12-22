@@ -291,9 +291,6 @@ func getPlanCostVer24PhysicalTableScan(pp base.PhysicalPlan, taskType property.T
 	// This is a table full scan
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableTiFlashScanCostFactor)
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptTableTiFlashScanCostFactor)
-	if p.EngineRiskPenalty > 1 {
-		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.EngineRiskPenalty)
-	}
 	return p.PlanCostVer2, nil
 }
 

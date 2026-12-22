@@ -505,7 +505,7 @@ func compareTaskCost(curTask, bestTask base.Task) (curIsBetter bool, err error) 
 	if bestInvalid {
 		return true, nil
 	}
-	return curCost < bestCost, nil
+	return riskBiasedCost(curTask, curCost) < riskBiasedCost(bestTask, bestCost), nil
 }
 
 // getTaskPlanCost returns the cost of this task.
@@ -2725,15 +2725,6 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		}
 	}()
 
-	// engineBest keeps the cheapest task of each storage engine, for the risk-gated engine choice
-	// made after the loop.
-	engineBest := newRiskEngineChoice(ds)
-	defer func() {
-		if err == nil && t != nil {
-			t = engineBest.choose(t)
-		}
-	}()
-
 	for _, candidate := range candidates {
 		path := candidate.path
 		if path.PartialIndexPaths != nil {
@@ -2755,9 +2746,6 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			}
 			if curIsBetter {
 				t = idxMergeTask
-			}
-			if err := engineBest.offer(idxMergeTask, path); err != nil {
-				return nil, err
 			}
 			continue
 		}
@@ -2857,9 +2845,6 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 				}
 				if curIsBetter {
 					t = pointGetTask
-					if err := engineBest.offer(pointGetTask, path); err != nil {
-						return nil, err
-					}
 					continue
 				}
 			}
@@ -2892,9 +2877,6 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			if curIsBetter {
 				t = tblTask
 			}
-			if err := engineBest.offer(tblTask, path); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		// TiFlash storage do not support index scan.
@@ -2916,9 +2898,6 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		if curIsBetter {
 			t = idxTask
 		}
-		if err := engineBest.offer(idxTask, path); err != nil {
-			return nil, err
-		}
 	}
 
 	return
@@ -2934,98 +2913,134 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 // depends on how the engines are provisioned, which the optimizer cannot know and the variable
 // tells it.
 //
-// The uncertainty of a TiKV access path is the ratio between its worst-case and its estimated
-// row count (AccessPath.MaxCountAfterAccess / CountAfterAccess), 1 if no risk was identified.
-// The cost of the engine that the bias points away from is multiplied by ratio^|bias|, so a path
-// with no identified risk is never affected:
+// A table access is high-risk when the worst-case row count of its TiKV path is at least
+// engineRiskMinRatio times the estimate and at least engineRiskMinRows rows, see pathIsHighRisk.
+// The variable is a cost tolerance for plans that contain such an access:
 //
-//   - bias > 0 (toward TiFlash): the cheapest TiKV task is compared with the cheapest TiFlash
-//     task at ratio^bias times its cost, see riskEngineChoice. With a bias of 1 that is roughly
-//     its cost in the worst case.
-//   - bias < 0 (toward TiKV): the TiFlash scan costs ratio^|bias| times more, see
-//     tiflashRiskPenalty. The penalty is part of the scan cost because operators above the
-//     table also ask for TiFlash plans directly, where no TiKV task is at hand to compare with.
+//   - bias > 1: a plan that reads the access from TiKV is compared at bias times its cost, so a
+//     plan that reads TiFlash is taken if it costs up to bias times as much.
+//   - bias < -1: a plan that reads the access from TiFlash is compared at |bias| times its cost,
+//     so the TiKV plan is kept if it costs up to |bias| times as much.
+//
+// The factor depends only on the plan itself, never on the plan it is compared with, so the
+// comparisons stay a total order. The costs stored in the plans are not changed.
 
-// pathRiskRatio returns worst-case / estimated row count of an access path, at least 1.
-func pathRiskRatio(path *util.AccessPath) float64 {
-	if path.CountAfterAccess > 0 && path.MaxCountAfterAccess > path.CountAfterAccess {
-		return path.MaxCountAfterAccess / path.CountAfterAccess
+const (
+	// engineRiskMinRatio and engineRiskMinRows are prototype values, not tuned.
+	engineRiskMinRatio = 2.0
+	engineRiskMinRows  = 1000.0
+)
+
+// pathIsHighRisk reports whether the rows a TiKV access path has to fetch could be far more than
+// estimated. Filters evaluated on the index decide how many rows need a table lookup; their
+// selectivity is an estimate with no bound of its own, so the worst case is that they remove
+// nothing.
+func pathIsHighRisk(path *util.AccessPath) bool {
+	if path.CountAfterAccess <= 0 {
+		return false
 	}
-	return 1
+	est, worst := pathFetchRows(path), max(path.CountAfterAccess, path.MaxCountAfterAccess)
+	return worst >= engineRiskMinRows && worst >= est*engineRiskMinRatio
 }
 
-// tiflashRiskPenalty returns the factor to multiply the cost of a TiFlash scan of ds by.
-// The risk is taken from the TiKV path that reads the fewest rows, which is the path TiFlash
-// competes with.
-func tiflashRiskPenalty(ds *logicalop.DataSource) float64 {
+// pathFetchRows returns the estimated number of rows a TiKV access path reads after its index
+// filters: the rows it looks up in the table, or for a covering index all rows of the range.
+func pathFetchRows(path *util.AccessPath) float64 {
+	if len(path.IndexFilters) > 0 && path.CountAfterIndex > 0 && !path.IsSingleScan {
+		return min(path.CountAfterAccess, path.CountAfterIndex)
+	}
+	return path.CountAfterAccess
+}
+
+// scanEngineRisk reports whether a scan of ds through path is to be marked for
+// tidb_opt_risk_engine_bias: a high-risk TiKV path when the bias moves risk to TiFlash, or the
+// TiFlash path when the bias keeps risk on TiKV and the TiKV access it replaces is high-risk.
+func scanEngineRisk(ds *logicalop.DataSource, path *util.AccessPath) bool {
 	vars := ds.SCtx().GetSessionVars()
 	if _, ok := vars.GetIsolationReadEngines()[kv.TiKV]; !ok || ds.PreferStoreType&h.PreferTiFlash != 0 {
-		return 1 // TiKV cannot take this access
+		return false // TiKV cannot take this access
 	}
-	var best *util.AccessPath
-	for _, path := range ds.PossibleAccessPaths {
-		if path.StoreType == kv.TiFlash || path.PartialIndexPaths != nil {
+	// The TiKV access TiFlash competes with: the path that fetches the fewest rows.
+	var kvBest *util.AccessPath
+	hasFlash := false
+	for _, p := range ds.PossibleAccessPaths {
+		if p.StoreType == kv.TiFlash {
+			hasFlash = true
 			continue
 		}
-		if best == nil || path.CountAfterAccess < best.CountAfterAccess {
-			best = path
+		if p.PartialIndexPaths != nil {
+			continue
+		}
+		if kvBest == nil || pathFetchRows(p) < pathFetchRows(kvBest) {
+			kvBest = p
 		}
 	}
-	if best == nil {
-		return 1
+	if !hasFlash || kvBest == nil {
+		return false
 	}
 	vars.RecordRelevantOptVar(vardef.TiDBOptRiskEngineBias)
-	if vars.RiskEngineBias >= 0 {
-		return 1
+	switch {
+	case vars.RiskEngineBias > 1:
+		return path.StoreType != kv.TiFlash && pathIsHighRisk(path)
+	case vars.RiskEngineBias < -1:
+		return path.StoreType == kv.TiFlash && pathIsHighRisk(kvBest)
 	}
-	return math.Pow(pathRiskRatio(best), -vars.RiskEngineBias)
+	return false
 }
 
-// riskEngineChoice keeps the cheapest task of each storage engine for one table access, and
-// applies a bias toward TiFlash when the two are compared.
-type riskEngineChoice struct {
-	bias float64
-
-	kv, flash         base.Task
-	kvCost, flashCost float64
-	// kvRisk is the risk ratio of the access path of the cheapest TiKV task.
-	kvRisk float64
-}
-
-func newRiskEngineChoice(ds *logicalop.DataSource) *riskEngineChoice {
-	return &riskEngineChoice{bias: ds.SCtx().GetSessionVars().RiskEngineBias}
-}
-
-// offer records a candidate task and the access path it was built from.
-func (c *riskEngineChoice) offer(task base.Task, path *util.AccessPath) error {
-	if c.bias <= 0 || task == nil || task.Invalid() {
-		return nil
+// riskBiasedCost returns the cost a task is compared at under tidb_opt_risk_engine_bias.
+func riskBiasedCost(t base.Task, cost float64) float64 {
+	if t.Invalid() {
+		return cost
 	}
-	cost, invalid, err := getTaskPlanCost(task)
-	if err != nil || invalid {
-		return err
+	var plans []base.PhysicalPlan
+	if cop, ok := t.(*physicalop.CopTask); ok {
+		plans = append(append(plans, cop.IndexPlan, cop.TablePlan), cop.IdxMergePartPlans...)
+	} else {
+		plans = append(plans, t.Plan())
 	}
-	if path.StoreType == kv.TiFlash {
-		if c.flash == nil || cost < c.flashCost {
-			c.flash, c.flashCost = task, cost
+	var sctx base.PlanContext
+	for _, p := range plans {
+		if p != nil {
+			sctx = p.SCtx()
+			break
 		}
-		return nil
 	}
-	if c.kv == nil || cost < c.kvCost {
-		c.kv, c.kvCost, c.kvRisk = task, cost, pathRiskRatio(path)
+	if sctx == nil {
+		return cost
 	}
-	return nil
+	factor := math.Abs(sctx.GetSessionVars().RiskEngineBias)
+	if factor <= 1 {
+		return cost
+	}
+	for _, p := range plans {
+		if planHasEngineRisk(p) {
+			return cost * factor
+		}
+	}
+	return cost
 }
 
-// choose returns the task to use, given the task that plain cost comparison picked.
-func (c *riskEngineChoice) choose(best base.Task) base.Task {
-	if c.kv == nil || c.flash == nil || c.kvRisk <= 1 {
-		return best
+// planHasEngineRisk reports whether a plan tree contains a scan marked by scanEngineRisk.
+func planHasEngineRisk(p base.PhysicalPlan) bool {
+	if p == nil {
+		return false
 	}
-	if c.flashCost < c.kvCost*math.Pow(c.kvRisk, c.bias) {
-		return c.flash
+	switch x := p.(type) {
+	case *physicalop.PhysicalTableScan:
+		return x.EngineRisk
+	case *physicalop.PhysicalIndexScan:
+		return x.EngineRisk
+	case *physicalop.PhysicalTableReader:
+		return planHasEngineRisk(x.TablePlan)
+	case *physicalop.PhysicalIndexReader:
+		return planHasEngineRisk(x.IndexPlan)
+	case *physicalop.PhysicalIndexLookUpReader:
+		return planHasEngineRisk(x.IndexPlan) || planHasEngineRisk(x.TablePlan)
+	case *physicalop.PhysicalIndexMergeReader:
+		return slices.ContainsFunc(x.PartialPlansRaw, planHasEngineRisk) || planHasEngineRisk(x.TablePlan)
 	}
-	return c.kv
+	return slices.ContainsFunc(p.Children(), planHasEngineRisk)
 }
 
 // skipScanSkylineChecking reports whether the DataSource and required property
@@ -3548,6 +3563,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 
 	path := candidate.path
 	is := physicalop.GetOriginalPhysicalIndexScan(ds, prop, path, candidate.matchPropResult.Matched(), candidate.path.IsSingleScan)
+	is.EngineRisk = scanEngineRisk(ds, path)
 	if candidate.notNullIndexReaderSchema != nil {
 		is.DataSourceSchema = candidate.notNullIndexReaderSchema
 	}
@@ -3809,9 +3825,7 @@ func convertToTableScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	if err != nil {
 		return base.InvalidTask, err
 	}
-	if ts.StoreType == kv.TiFlash {
-		ts.EngineRiskPenalty = tiflashRiskPenalty(ds)
-	}
+	ts.EngineRisk = scanEngineRisk(ds, candidate.path)
 	// In disaggregated tiflash mode, only MPP is allowed, cop and batchCop is deprecated.
 	// So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.
 	isTiFlashPath := hasTiFlash && ts.StoreType == kv.TiFlash
